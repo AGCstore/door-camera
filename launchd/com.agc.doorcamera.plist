@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.agc.doorcamera</string>
+
+    <!-- The full repo lives at WorkingDirectory; the venv python is invoked
+         directly so PATH doesn't matter when launchd starts us up cold. -->
+    <key>WorkingDirectory</key>
+    <string>/Users/agc/Desktop/.claude/worktrees/bold-shockley</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Users/agc/Desktop/.claude/worktrees/bold-shockley/.venv/bin/python</string>
+        <string>run.py</string>
+        <string>--no-display</string>
+    </array>
+
+    <!-- Restart on crash and on logout->login transitions. -->
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+
+    <!-- Stream stdout/stderr into the same log dir the app uses so it's
+         all in one place when something misbehaves. -->
+    <key>StandardOutPath</key>
+    <string>/Users/agc/Desktop/.claude/worktrees/bold-shockley/launchd.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/agc/Desktop/.claude/worktrees/bold-shockley/launchd.err.log</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PYTHONUNBUFFERED</key>
+        <string>1</string>
+    </dict>
+</dict>
+</plist>

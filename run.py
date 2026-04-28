@@ -118,10 +118,20 @@ def main() -> int:
     )
 
     # --- DoorBird (optional) ---------------------------------------------
+    # If --mode continuous is forced AND the user supplied a generic camera
+    # source, prefer that — useful for laptop-webcam smoke tests against a
+    # config.json that still has placeholder DoorBird credentials.
     db_cfg = cfg.get("doorbird")
+    cam_source = cfg.get("camera", {}).get("source", 0)
     doorbird = None
     source: str | int
-    if db_cfg and db_cfg.get("host"):
+    use_doorbird = (
+        db_cfg
+        and db_cfg.get("host")
+        and not db_cfg.get("password", "").startswith("REPLACE_")
+        and args.mode != "continuous"
+    )
+    if use_doorbird:
         doorbird = DoorBird(DoorBirdConfig(
             host=db_cfg["host"],
             user=db_cfg["user"],
@@ -131,7 +141,7 @@ def main() -> int:
         source = doorbird.cfg.rtsp_url
         log.info("using DoorBird at %s", db_cfg["host"])
     else:
-        source = cfg.get("camera", {}).get("source", 0)
+        source = cam_source
         log.info("using generic camera source %r", source)
 
     mode = args.mode or cfg.get("mode", "events" if doorbird else "continuous")
