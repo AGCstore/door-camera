@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+
+# generated artifacts
+encodings.pkl
+snapshots/
+door_camera.log
+events.db
+config.json
+
+# keep folder structure but not the photos themselves (private)
+known_faces/*/
+!known_faces/.gitkeep

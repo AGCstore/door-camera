@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Door Camera</title>
+  <style>
+    :root {
+      --bg: #0e1116;
+      --panel: #161b22;
+      --border: #2a313c;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --good: #2ea043;
+      --bad:  #f85149;
+      --warn: #d29922;
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
+      font: 16px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; }
+    header { padding: 14px 20px; border-bottom: 1px solid var(--border);
+      display: flex; align-items: center; justify-content: space-between; }
+    header h1 { margin: 0; font-size: 20px; letter-spacing: .5px; }
+    header .stats { color: var(--muted); font-variant-numeric: tabular-nums; }
+    main { display: grid; gap: 16px; padding: 16px;
+      grid-template-columns: minmax(0, 2fr) minmax(280px, 1fr); height: calc(100% - 56px); }
+    .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
+      overflow: hidden; display: flex; flex-direction: column; }
+    .panel header { border-bottom: 1px solid var(--border); padding: 10px 14px; }
+    .panel header h2 { margin: 0; font-size: 14px; color: var(--muted); text-transform: uppercase;
+      letter-spacing: 1px; font-weight: 600; }
+    .video { background: #000; flex: 1; display: flex; align-items: center; justify-content: center; }
+    .video img { max-width: 100%; max-height: 100%; }
+    .events { overflow-y: auto; }
+    .event { display: grid; grid-template-columns: 56px 1fr auto; gap: 10px; padding: 10px 14px;
+      border-bottom: 1px solid var(--border); align-items: center; }
+    .event img { width: 56px; height: 56px; object-fit: cover; border-radius: 4px; background: #000; }
+    .event .name { font-weight: 600; }
+    .event .name.unknown { color: var(--bad); }
+    .event .name.known   { color: var(--good); }
+    .event .meta { color: var(--muted); font-size: 12px; }
+    .event time { color: var(--muted); font-variant-numeric: tabular-nums; font-size: 12px; }
+    .controls { padding: 12px 14px; border-top: 1px solid var(--border); display: flex; gap: 8px; }
+    button { background: var(--panel); color: var(--text); border: 1px solid var(--border);
+      padding: 8px 14px; border-radius: 6px; cursor: pointer; font: inherit; }
+    button.primary { background: var(--good); border-color: var(--good); color: #fff; }
+    button.primary:hover { filter: brightness(1.1); }
+    .pill { display: inline-block; padding: 1px 8px; border-radius: 999px;
+      background: var(--border); color: var(--muted); font-size: 11px; text-transform: uppercase;
+      letter-spacing: 1px; }
+    .pill.ring   { background: var(--warn); color: #000; }
+    .pill.motion { background: #1f6feb; color: #fff; }
+    .pill.unlock { background: var(--good); color: #fff; }
+    .pill.unlock_denied { background: var(--bad); color: #fff; }
+    .pill.sighting { background: var(--border); color: var(--text); }
+    select { background: var(--panel); color: var(--text); border: 1px solid var(--border);
+      padding: 6px 10px; border-radius: 6px; font: inherit; }
+    .empty { padding: 24px; color: var(--muted); text-align: center; }
+    @media (max-width: 900px) {
+      main { grid-template-columns: 1fr; height: auto; }
+      .video { aspect-ratio: 16 / 9; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Door Camera</h1>
+    <div class="stats" id="stats">—</div>
+  </header>
+
+  <main>
+    <section class="panel">
+      <header style="display:flex;align-items:center;justify-content:space-between;">
+        <h2>Live</h2>
+        <select id="cam" title="camera"></select>
+      </header>
+      <div class="video">
+        <img id="stream" src="/stream.mjpg" alt="live stream">
+      </div>
+      <div class="controls">
+        <button class="primary" id="unlock">Unlock door</button>
+        <span id="unlock-status" style="align-self:center;color:var(--muted);"></span>
+      </div>
+    </section>
+
+    <section class="panel">
+      <header><h2>Recent events</h2></header>
+      <div class="events" id="events"><div class="empty">Loading…</div></div>
+    </section>
+  </main>
+
+  <script>
+    const fmt = (ts) => new Date(ts * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+
+    async function loadEvents() {
+      try {
+        const [evRes, stRes] = await Promise.all([
+          fetch('/api/events?limit=40'),
+          fetch('/api/stats'),
+        ]);
+        const events = await evRes.json();
+        const stats = await stRes.json();
+
+        const statsEl = document.getElementById('stats');
+        const parts = ['sighting', 'ring', 'motion', 'unlock']
+          .map(k => `${k}: ${stats[k] || 0}`).join('  ·  ');
+        const denied = stats['unlock_denied'] ? `  ·  denied: ${stats['unlock_denied']}` : '';
+        statsEl.textContent = `last 24h — ${parts}${denied}`;
+
+        const eventsEl = document.getElementById('events');
+        if (!events.length) {
+          eventsEl.innerHTML = '<div class="empty">No events yet.</div>';
+          return;
+        }
+        eventsEl.innerHTML = events.map(e => {
+          const known = e.name && e.name !== 'unknown';
+          const nameClass = known ? 'known' : 'unknown';
+          const nameText = e.name || (e.kind === 'sighting' ? 'unknown' : '—');
+          const img = e.snapshot_path
+            ? `<img src="/snapshots/${e.snapshot_path}" alt="">`
+            : `<div></div>`;
+          return `
+            <div class="event">
+              ${img}
+              <div>
+                <div><span class="name ${nameClass}">${nameText}</span></div>
+                <div class="meta"><span class="pill ${e.kind}">${e.kind}</span> ${e.camera ? `@${e.camera} ` : ''}${e.detail || ''}</div>
+              </div>
+              <time>${fmt(e.ts)}</time>
+            </div>`;
+        }).join('');
+      } catch (err) {
+        console.error(err);
+      }
+    }
+
+    // Populate the camera selector and switch the live stream.
+    async function loadCameras() {
+      try {
+        const cams = await (await fetch('/api/cameras')).json();
+        const sel = document.getElementById('cam');
+        sel.innerHTML = cams.map(c => `<option value="${c}">${c}</option>`).join('');
+        sel.style.display = cams.length > 1 ? '' : 'none';
+        sel.addEventListener('change', () => {
+          document.getElementById('stream').src = `/stream.mjpg?cam=${encodeURIComponent(sel.value)}`;
+        });
+      } catch (e) { console.error(e); }
+    }
+
+    document.getElementById('unlock').addEventListener('click', async () => {
+      const status = document.getElementById('unlock-status');
+      // The unlock token is kept in this browser's localStorage, never in the
+      // page source. Prompt once, then reuse it.
+      let token = localStorage.getItem('unlockToken') || '';
+      if (!token) {
+        token = prompt('Unlock token:') || '';
+        if (token) localStorage.setItem('unlockToken', token);
+      }
+      status.textContent = 'unlocking…';
+      try {
+        const r = await fetch('/api/unlock', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Unlock-Token': token },
+          body: '{}',
+        });
+        const data = await r.json();
+        if (r.status === 401) localStorage.removeItem('unlockToken'); // bad token, re-prompt next time
+        status.textContent = r.ok ? 'unlocked.' : `failed: ${data.error}`;
+      } catch (e) {
+        status.textContent = `failed: ${e.message}`;
+      }
+      setTimeout(() => { status.textContent = ''; }, 4000);
+    });
+
+    loadCameras();
+    loadEvents();
+    setInterval(loadEvents, 2000);
+  </script>
+</body>
+</html>
