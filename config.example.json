@@ -13,7 +13,7 @@
     {
       "name": "loading-dock",
       "mode": "continuous",
-      "source": "rtsp://user:pass@192.168.1.60/stream1"
+      "source": "rtsp://192.168.1.60:554/stream1"
     }
   ],
   "recognition": {

@@ -84,9 +84,13 @@ Cameras are a list — each entry has a `name`, a `mode`, and either a
   {"name": "front", "mode": "events",
    "doorbird": {"host": "192.168.1.50", "user": "ggg0001", "password": "..."}},
   {"name": "loading-dock", "mode": "continuous",
-   "source": "rtsp://user:pass@192.168.1.60/stream1"}
+   "source": "rtsp://192.168.1.60:554/stream1"}
 ]
 ```
+
+If a camera's RTSP stream needs credentials, embed them in the URL
+(`rtsp://USER:PASS@host/stream`) in your private `config.json` — keep them out
+of any committed example.
 
 Key fields:
 
