@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 
-import cv2
-import face_recognition
 import numpy as np
 
 from .faces import FaceDatabase
+
+logger = logging.getLogger("door_camera.recognizer")
 
 
 @dataclass
@@ -23,6 +24,8 @@ class Recognizer:
 
     The frame is downscaled before detection for speed; bounding boxes are
     rescaled back to the original frame coordinates before being returned.
+    A bad/corrupt frame yields an empty result rather than raising, so a single
+    glitch can't take down the capture loop.
     """
 
     def __init__(self, db: FaceDatabase, downscale: float = 0.25, tolerance: float = 0.6):
@@ -33,6 +36,16 @@ class Recognizer:
         self.tolerance = tolerance
 
     def detect(self, frame_bgr: np.ndarray) -> list[Detection]:
+        try:
+            return self._detect(frame_bgr)
+        except Exception:  # noqa: BLE001 - never let one frame crash the pipeline
+            logger.exception("recognition failed on a frame; skipping it")
+            return []
+
+    def _detect(self, frame_bgr: np.ndarray) -> list[Detection]:
+        import cv2
+        import face_recognition
+
         small = cv2.resize(frame_bgr, (0, 0), fx=self.downscale, fy=self.downscale)
         rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
 

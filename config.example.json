@@ -1,14 +1,21 @@
 {
-  "mode": "events",
-  "doorbird": {
-    "host": "192.168.1.50",
-    "user": "ggg0001",
-    "password": "REPLACE_ME",
-    "scheme": "http"
-  },
-  "camera": {
-    "source": 0
-  },
+  "cameras": [
+    {
+      "name": "front",
+      "mode": "events",
+      "doorbird": {
+        "host": "192.168.1.50",
+        "user": "ggg0001",
+        "password": "REPLACE_ME",
+        "scheme": "http"
+      }
+    },
+    {
+      "name": "loading-dock",
+      "mode": "continuous",
+      "source": "rtsp://user:pass@192.168.1.60/stream1"
+    }
+  ],
   "recognition": {
     "tolerance": 0.6,
     "downscale": 0.25,
@@ -20,7 +27,29 @@
   "server": {
     "host": "0.0.0.0",
     "port": 8080,
-    "unlock_token": ""
+    "unlock_token": "REPLACE_ME",
+    "require_token_for_unlock": true,
+    "rate_limit_per_minute": 6
+  },
+  "alerts": {
+    "webhook_url": "",
+    "on_ring": true,
+    "on_unknown": true,
+    "on_unlock": true,
+    "throttle_seconds": 60,
+    "email": {
+      "to": "",
+      "host": "smtp.example.com",
+      "port": 587,
+      "starttls": true,
+      "username": "",
+      "password": "",
+      "from": "door-camera@atlantagoldandcoin.com"
+    }
+  },
+  "retention": {
+    "event_days": 30,
+    "snapshot_days": 30
   },
   "paths": {
     "known_faces": "known_faces",

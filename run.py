@@ -1,44 +1,44 @@
 """Door camera entrypoint.
 
-Pulls together: DoorBird (or generic) capture, face recognition, event
-storage, and the dashboard server. Runs in two modes:
+Pulls together: per-camera capture + recognition workers, event storage,
+alerting, retention, and the dashboard server. Each camera in config.json runs
+its own worker, either:
 
-    --mode events      (default for DoorBird) Idle most of the time; recognize
-                       a few seconds of frames every time the doorbell rings
-                       or motion fires. Cheap on CPU.
+    mode "events"      Idle most of the time; recognize a few seconds of frames
+                       every time a DoorBird ring/motion fires. Cheap on CPU.
 
-    --mode continuous  Process every Nth frame around the clock. Use this for
-                       a generic webcam without DoorBird events.
+    mode "continuous"  Process every Nth frame around the clock. Use this for a
+                       generic webcam or PoE camera without DoorBird events.
+
+A legacy single-camera config (top-level doorbird/camera/mode) still works; it
+is normalized into a one-entry camera list at load time.
 """
 
 from __future__ import annotations
 
 import argparse
-import json
 import logging
 import signal
 import sys
-import threading
 import time
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-import cv2
-
-from door_camera.camera import Camera
-from door_camera.display import draw
-from door_camera.doorbird import DoorBird, DoorBirdConfig, DoorBirdEvent
+from door_camera import retention
+from door_camera.alerts import AlertConfig, Notifier
+from door_camera.config import ConfigError, load_config
+from door_camera.doorbird import DoorBird, DoorBirdConfig
 from door_camera.events import EventLogger
 from door_camera.faces import FaceDatabase
 from door_camera.recognizer import Recognizer
 from door_camera.server import FrameBus, create_app, serve_in_thread
 from door_camera.store import EventStore
+from door_camera.worker import CameraWorker
 
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="DoorBird-aware facial recognition door camera.")
     p.add_argument("--config", type=Path, default=Path("config.json"))
-    p.add_argument("--mode", choices=("events", "continuous"), default=None,
-                   help="Override the mode in config.json.")
     p.add_argument("--rebuild", action="store_true",
                    help="Rebuild the face encodings cache before starting.")
     p.add_argument("--no-server", action="store_true", help="Don't run the dashboard.")
@@ -46,48 +46,37 @@ def parse_args() -> argparse.Namespace:
     return p.parse_args()
 
 
-def load_config(path: Path) -> dict:
-    if not path.exists():
-        print(f"error: config file {path} not found. Copy config.example.json to config.json.")
-        sys.exit(2)
-    return json.loads(path.read_text())
-
-
 def configure_logging(log_file: Path) -> None:
     log_file.parent.mkdir(parents=True, exist_ok=True)
+    handlers = [
+        RotatingFileHandler(log_file, maxBytes=5_000_000, backupCount=5),
+        logging.StreamHandler(sys.stdout),
+    ]
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
-        handlers=[logging.FileHandler(log_file), logging.StreamHandler(sys.stdout)],
+        handlers=handlers,
     )
 
 
-def process_window(
-    cam: Camera,
-    recognizer: Recognizer,
-    events: EventLogger,
-    frame_bus: FrameBus,
-    duration_s: float,
-    every: int,
-    trigger: str,
-) -> None:
-    """Pull frames from `cam` for `duration_s` seconds, recognizing every Nth."""
-    end = time.monotonic() + duration_s
-    last_dets = []
-    for i, frame in enumerate(cam.frames()):
-        if time.monotonic() > end:
-            return
-        if i % max(1, every) == 0:
-            last_dets = recognizer.detect(frame)
-            if last_dets:
-                events.handle(last_dets, frame, trigger=trigger)
-        frame_bus.publish(draw(frame, last_dets))
+def _build_doorbird(db_cfg: dict) -> DoorBird:
+    return DoorBird(DoorBirdConfig(
+        host=db_cfg["host"],
+        user=db_cfg["user"],
+        password=db_cfg["password"],
+        scheme=db_cfg.get("scheme", "http"),
+    ))
 
 
 def main() -> int:
     args = parse_args()
-    cfg = load_config(args.config)
-    paths = cfg.get("paths", {})
+    try:
+        cfg = load_config(args.config)
+    except ConfigError as exc:
+        print(f"config error: {exc}", file=sys.stderr)
+        return 2
+
+    paths = cfg["paths"]
     snapshot_dir = Path(paths.get("snapshots", "snapshots"))
     known_faces_dir = Path(paths.get("known_faces", "known_faces"))
     db_path = Path(paths.get("database", "events.db"))
@@ -96,132 +85,137 @@ def main() -> int:
     configure_logging(log_path)
     log = logging.getLogger("door_camera")
 
-    db = FaceDatabase(known_faces_dir)
+    # --- face database ---------------------------------------------------
+    facedb = FaceDatabase(known_faces_dir)
     if args.rebuild:
-        db.build()
+        facedb.build()
     else:
-        db.load_or_build()
-    log.info("loaded %d known face encoding(s)", len(db.faces))
+        facedb.load_or_build()
+    log.info("loaded %d known face encoding(s)", len(facedb.faces))
 
-    rec_cfg = cfg.get("recognition", {})
+    rec_cfg = cfg["recognition"]
     recognizer = Recognizer(
-        db,
+        facedb,
         downscale=rec_cfg.get("downscale", 0.25),
         tolerance=rec_cfg.get("tolerance", 0.6),
     )
     store = EventStore(db_path)
+
+    # --- alerting --------------------------------------------------------
+    notifier = Notifier(AlertConfig.from_dict(cfg["alerts"]))
+    if notifier.cfg.enabled:
+        log.info("alerts enabled (webhook=%s email=%s)",
+                 bool(notifier.cfg.webhook_url), bool(notifier.cfg.email.get("to")))
+
     events = EventLogger(
         snapshot_dir,
         store,
         cooldown_seconds=rec_cfg.get("cooldown_seconds", 30),
         snapshot_known=rec_cfg.get("snapshot_known", False),
+        notifier=notifier,
     )
 
-    # --- DoorBird (optional) ---------------------------------------------
-    # If --mode continuous is forced AND the user supplied a generic camera
-    # source, prefer that — useful for laptop-webcam smoke tests against a
-    # config.json that still has placeholder DoorBird credentials.
-    db_cfg = cfg.get("doorbird")
-    cam_source = cfg.get("camera", {}).get("source", 0)
-    doorbird = None
-    source: str | int
-    use_doorbird = (
-        db_cfg
-        and db_cfg.get("host")
-        and not db_cfg.get("password", "").startswith("REPLACE_")
-        and args.mode != "continuous"
-    )
-    if use_doorbird:
-        doorbird = DoorBird(DoorBirdConfig(
-            host=db_cfg["host"],
-            user=db_cfg["user"],
-            password=db_cfg["password"],
-            scheme=db_cfg.get("scheme", "http"),
-        ))
-        source = doorbird.cfg.rtsp_url
-        log.info("using DoorBird at %s", db_cfg["host"])
-    else:
-        source = cam_source
-        log.info("using generic camera source %r", source)
-
-    mode = args.mode or cfg.get("mode", "events" if doorbird else "continuous")
+    # --- build a worker per configured camera ----------------------------
     every = rec_cfg.get("every", 2)
+    window_s = float(rec_cfg.get("event_window_seconds", 8))
+    workers: list[CameraWorker] = []
+    frame_buses: dict[str, FrameBus] = {}
+    unlock_doorbird: DoorBird | None = None
+
+    for cam in cfg["cameras"]:
+        name = cam["name"]
+        mode = cam.get("mode", "continuous")
+        doorbird = _build_doorbird(cam["doorbird"]) if cam.get("doorbird") else None
+        if doorbird and unlock_doorbird is None:
+            unlock_doorbird = doorbird  # dashboard unlock targets the first DoorBird
+        bus = FrameBus()
+        frame_buses[name] = bus
+        worker = CameraWorker(
+            name=name,
+            mode=mode,
+            recognizer=recognizer,
+            events=events,
+            frame_bus=bus,
+            every=every,
+            event_window_seconds=window_s,
+            source=cam.get("source"),
+            doorbird=doorbird,
+            notifier=notifier,
+            store=store,
+        )
+        workers.append(worker)
+        log.info("camera %r: mode=%s source=%s", name, mode,
+                 "doorbird" if doorbird else cam.get("source"))
 
     # --- dashboard server ------------------------------------------------
-    frame_bus = FrameBus()
-    server_thread = None
     if not args.no_server:
-        srv_cfg = cfg.get("server", {})
-        on_unlock = doorbird.open_door if doorbird else None
+        srv_cfg = cfg["server"]
         app = create_app(
             store=store,
             snapshot_dir=snapshot_dir,
             known_faces_dir=known_faces_dir,
-            frame_bus=frame_bus,
-            on_unlock=on_unlock,
+            frame_buses=frame_buses,
+            on_unlock=unlock_doorbird.open_door if unlock_doorbird else None,
             unlock_token=srv_cfg.get("unlock_token") or None,
+            notifier=notifier,
+            rate_limit_per_minute=int(srv_cfg.get("rate_limit_per_minute", 6)),
         )
-        server_thread = serve_in_thread(
-            app,
-            host=srv_cfg.get("host", "0.0.0.0"),
-            port=int(srv_cfg.get("port", 8080)),
-        )
-        log.info("dashboard on http://%s:%s", srv_cfg.get("host", "0.0.0.0"), srv_cfg.get("port", 8080))
+        host = srv_cfg.get("host", "0.0.0.0")
+        port = int(srv_cfg.get("port", 8080))
+        serve_in_thread(app, host=host, port=port)
+        log.info("dashboard on http://%s:%s", host, port)
 
-    # --- DoorBird event subscriber (only in events mode) -----------------
-    pending_trigger: dict[str, str] = {}
-    pending_lock = threading.Lock()
-
-    if doorbird and mode == "events":
-        def on_event(ev: DoorBirdEvent) -> None:
-            if ev.state != "H":  # only trigger on the rising edge
-                return
-            log.info("doorbird event %s", ev.kind)
-            store.add(kind="ring" if ev.kind == "doorbell" else "motion",
-                      detail=f"{ev.kind}:{ev.state}")
-            with pending_lock:
-                pending_trigger["trigger"] = ev.kind
-        doorbird.monitor_in_thread(on_event)
-
-    # --- shutdown handling -----------------------------------------------
+    # --- retention sweeper ----------------------------------------------
     stop = {"flag": False}
+    ret_cfg = cfg["retention"]
+    retention.run_in_thread(
+        store, snapshot_dir,
+        event_days=float(ret_cfg.get("event_days", 30)),
+        snapshot_days=float(ret_cfg.get("snapshot_days", 30)),
+        stop_flag=stop,
+    )
+
+    # --- start workers ---------------------------------------------------
     signal.signal(signal.SIGINT, lambda *_: stop.update(flag=True))
+    signal.signal(signal.SIGTERM, lambda *_: stop.update(flag=True))
+    for w in workers:
+        w.start()
+    log.info("started %d camera worker(s)", len(workers))
 
-    # --- main loop -------------------------------------------------------
+    # Optional local preview of the first camera (kept on the main thread —
+    # OpenCV's GUI isn't thread-safe). The dashboard is the primary UI.
+    show = not args.no_display
+    default_bus = next(iter(frame_buses.values()), None)
     try:
-        if mode == "continuous":
-            with Camera(source) as cam:
-                last_dets = []
-                for i, frame in enumerate(cam.frames()):
-                    if stop["flag"]:
-                        break
-                    if i % max(1, every) == 0:
-                        last_dets = recognizer.detect(frame)
-                        if last_dets:
-                            events.handle(last_dets, frame, trigger="continuous")
-                    annotated = draw(frame, last_dets)
-                    frame_bus.publish(annotated)
-                    if not args.no_display:
-                        cv2.imshow("door-camera", annotated)
-                        if cv2.waitKey(1) & 0xFF == ord("q"):
-                            break
-        else:  # events mode
-            window_s = float(rec_cfg.get("event_window_seconds", 8))
-            log.info("events mode: idle until DoorBird ring/motion (window=%.1fs)", window_s)
-            while not stop["flag"]:
-                with pending_lock:
-                    trig = pending_trigger.pop("trigger", None)
-                if trig is None:
-                    time.sleep(0.2)
-                    continue
-                log.info("processing %.1fs window for trigger=%s", window_s, trig)
-                with Camera(source) as cam:
-                    process_window(cam, recognizer, events, frame_bus, window_s, every, trig)
-    finally:
-        if not args.no_display:
-            cv2.destroyAllWindows()
+        while not stop["flag"]:
+            if show and default_bus is not None:
+                import cv2
 
-    log.info("shutting down")
+                jpg = default_bus.latest_jpeg()
+                if jpg is not None:
+                    import numpy as np
+
+                    frame = cv2.imdecode(np.frombuffer(jpg, np.uint8), cv2.IMREAD_COLOR)
+                    cv2.imshow("door-camera", frame)
+                    if cv2.waitKey(1) & 0xFF == ord("q"):
+                        break
+                else:
+                    time.sleep(0.1)
+            else:
+                time.sleep(0.5)
+    finally:
+        stop["flag"] = True
+        for w in workers:
+            w.stop()
+        if show:
+            try:
+                import cv2
+
+                cv2.destroyAllWindows()
+            except Exception:  # noqa: BLE001
+                pass
+        store.close()
+        log.info("shutting down")
     return 0
 
 

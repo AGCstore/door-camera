@@ -51,7 +51,10 @@
     .pill.ring   { background: var(--warn); color: #000; }
     .pill.motion { background: #1f6feb; color: #fff; }
     .pill.unlock { background: var(--good); color: #fff; }
+    .pill.unlock_denied { background: var(--bad); color: #fff; }
     .pill.sighting { background: var(--border); color: var(--text); }
+    select { background: var(--panel); color: var(--text); border: 1px solid var(--border);
+      padding: 6px 10px; border-radius: 6px; font: inherit; }
     .empty { padding: 24px; color: var(--muted); text-align: center; }
     @media (max-width: 900px) {
       main { grid-template-columns: 1fr; height: auto; }
@@ -67,9 +70,12 @@
 
   <main>
     <section class="panel">
-      <header><h2>Live</h2></header>
+      <header style="display:flex;align-items:center;justify-content:space-between;">
+        <h2>Live</h2>
+        <select id="cam" title="camera"></select>
+      </header>
       <div class="video">
-        <img src="/stream.mjpg" alt="live stream">
+        <img id="stream" src="/stream.mjpg" alt="live stream">
       </div>
       <div class="controls">
         <button class="primary" id="unlock">Unlock door</button>
@@ -98,7 +104,8 @@
         const statsEl = document.getElementById('stats');
         const parts = ['sighting', 'ring', 'motion', 'unlock']
           .map(k => `${k}: ${stats[k] || 0}`).join('  ·  ');
-        statsEl.textContent = `last 24h — ${parts}`;
+        const denied = stats['unlock_denied'] ? `  ·  denied: ${stats['unlock_denied']}` : '';
+        statsEl.textContent = `last 24h — ${parts}${denied}`;
 
         const eventsEl = document.getElementById('events');
         if (!events.length) {
@@ -117,7 +124,7 @@
               ${img}
               <div>
                 <div><span class="name ${nameClass}">${nameText}</span></div>
-                <div class="meta"><span class="pill ${e.kind}">${e.kind}</span> ${e.detail || ''}</div>
+                <div class="meta"><span class="pill ${e.kind}">${e.kind}</span> ${e.camera ? `@${e.camera} ` : ''}${e.detail || ''}</div>
               </div>
               <time>${fmt(e.ts)}</time>
             </div>`;
@@ -127,12 +134,37 @@
       }
     }
 
+    // Populate the camera selector and switch the live stream.
+    async function loadCameras() {
+      try {
+        const cams = await (await fetch('/api/cameras')).json();
+        const sel = document.getElementById('cam');
+        sel.innerHTML = cams.map(c => `<option value="${c}">${c}</option>`).join('');
+        sel.style.display = cams.length > 1 ? '' : 'none';
+        sel.addEventListener('change', () => {
+          document.getElementById('stream').src = `/stream.mjpg?cam=${encodeURIComponent(sel.value)}`;
+        });
+      } catch (e) { console.error(e); }
+    }
+
     document.getElementById('unlock').addEventListener('click', async () => {
       const status = document.getElementById('unlock-status');
+      // The unlock token is kept in this browser's localStorage, never in the
+      // page source. Prompt once, then reuse it.
+      let token = localStorage.getItem('unlockToken') || '';
+      if (!token) {
+        token = prompt('Unlock token:') || '';
+        if (token) localStorage.setItem('unlockToken', token);
+      }
       status.textContent = 'unlocking…';
       try {
-        const r = await fetch('/api/unlock', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}' });
+        const r = await fetch('/api/unlock', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Unlock-Token': token },
+          body: '{}',
+        });
         const data = await r.json();
+        if (r.status === 401) localStorage.removeItem('unlockToken'); // bad token, re-prompt next time
         status.textContent = r.ok ? 'unlocked.' : `failed: ${data.error}`;
       } catch (e) {
         status.textContent = `failed: ${e.message}`;
@@ -140,6 +172,7 @@
       setTimeout(() => { status.textContent = ''; }, 4000);
     });
 
+    loadCameras();
     loadEvents();
     setInterval(loadEvents, 2000);
   </script>
